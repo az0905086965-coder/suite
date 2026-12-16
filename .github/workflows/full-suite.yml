@@ -1,0 +1,352 @@
+# 在名為 suite 的公開 GitHub 儲存庫內，先將 Settings → Pages → Source 設為 GitHub Actions。
+# 將本檔全文貼至 .github/workflows/full-suite.yml，提交至預設分支。
+# 只發布公開程式與授權。不要把房間連結、玩家資料、密碼或角色卡上傳至儲存庫。
+name: Full Suite Combat
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: read
+
+concurrency:
+  group: full-suite-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SUITE_BASE: suite
+      SUITE_CHANNEL: stable
+    steps:
+      - name: Check Pages path
+        run: |
+          if [ "${GITHUB_REPOSITORY#*/}" != "suite" ]; then
+            echo "::error::請把 GitHub 儲存庫命名為小寫的 suite，再重新執行。"
+            exit 1
+          fi
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: actions/checkout@v6
+        with:
+          repository: FullPeople/obr-suite
+          ref: 729edd0747657c0afb90e3c9b162fe02450e19d4
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.9.0'
+          package-manager-cache: false
+      - name: Read this deployment recipe
+        uses: actions/checkout@v6
+        with:
+          path: workflow
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+      - name: Prepare the combat edition
+        working-directory: app
+        env:
+          PAGES_BASE: ${{ steps.pages.outputs.base_url }}
+        shell: python
+        run: |
+          # The edit ranges below target only the pinned 1.3.34 commit.
+          from pathlib import Path
+          import re, json
+          def read(name):
+              return Path(name).read_text(encoding="utf-8")
+          def save(name, s):
+              Path(name).write_text(s, encoding="utf-8")
+          def sections(name, *ranges):
+              lines = read(name).splitlines(keepends=True)
+              return "".join("".join(lines[first-1:last]) for first,last in ranges)
+          def change(text, old, new):
+              if text.count(old) != 1:
+                  raise ValueError("Unexpected upstream source near " + old[:54])
+              return text.replace(old, new, 1)
+          def replace(name, old, new):
+              save(name, change(read(name), old, new))
+          assert json.loads(read("public/manifest.json"))["version"] == "1.3.34"
+
+          # Only these six registration hooks run. The two HP modules share stat data with Boss and Bestiary.
+          active = {"initiative","bestiary","dice","bubbles","hpBar","bossBar"}
+          p = "src/background.ts"
+          bg = sections(p, (1,2),(5,9),(13,14),(19,19),(27,27),(29,30),(43,61),(66,115),(196,236),
+                        (297,638),(641,642),(647,647),(649,651),(689,706),(711,722),(777,795))
+          bg = change(bg, "onReady: announceMobilePresence", "onReady: async () => {}")
+          keys = set(re.findall(r"^  (\w+): \{ setup: ",bg,re.M))
+          assert keys == active, keys
+          save(p,bg)
+
+          # Keep existing token stats and bindings. Isolate settings from other Full Suite installations.
+          for file in Path("src").rglob("*"):
+              if file.suffix not in (".ts",".tsx",".js"): continue
+              raw = read(file)
+              updated = raw.replace("com.obr-suite/state", "com.obr-suite/combat-state-v1")
+              if raw != updated: save(file,updated)
+          p = "src/state.ts"
+          state = sections(p,(1,167)) + "export const DEFAULT_LIBRARIES: LibraryConfig[] = [];\n" + sections(p,(190,193))
+          flags = re.findall(r"^    (\w+): (?:true|false),",sections(p,(194,270)),re.M)
+          assert active.issubset(flags) and len(flags) >= 20
+          state += "".join(f"    {k}: {str(k in active).lower()},\n" for k in flags)
+          state += sections(p,(271,299),(364,9999))
+          state = change(state,'dataVersion: "2024",','dataVersion: "all",')
+          state = change(state,'    libraries,\n  };','    libraries: [],\n  };')
+          state = change(state,'if (typeof value === "boolean") mergedEnabled[key] = value;',
+                         'if (DEFAULT_STATE.enabled[key] && typeof value === "boolean") mergedEnabled[key] = value;')
+          save(p,state)
+
+          p = "src/cluster-row.ts"
+          row = sections(p,(1,16),(18,30),(43,43),(46,46),(49,52),(63,142),(176,176),(184,197),(209,220),
+                         (234,259),(267,269),(274,274),(276,277),(308,312),(363,368),(389,403),
+                         (441,450),(488,517),(519,532),(534,534))
+          assert "btnGear" in row and "btnBestiaryPopup" in row
+          save(p,row)
+
+          # Keep native skill checks, attacks, saves, stat editing and the GM visibility lock.
+          p = "src/modules/bestiary/monster-info-page.ts"
+          info = sections(p,(1,17),(19,344),(354,357)) + '    return display;\n' + sections(p,(359,636))
+          info += '  const stickyTop = statBanner;\n' + sections(p,(638,753))
+          info += '  const contentBlock = attrInner;\n' + sections(p,(762,803),(807,860),(951,1124),
+                                                                    (1127,1290),(1292,1377),(1379,9999))
+          save(p,info)
+          # A historical PC binding must not suppress the standalone HP panel when no sheet module runs.
+          replace("src/modules/hpBar/target.ts", "[CC_BIND_KEY, BESTIARY_SLUG_KEY].some", "[BESTIARY_SLUG_KEY].some")
+          p = "src/modules/bestiary/data.ts"
+          save(p, sections(p,(1,117)) + '  return "";\n' + sections(p,(122,9999)))
+          p = "src/modules/bestiary/panel-page.tsx"
+          replace(p,'{t(lang, "bestiaryNoMatch")}', '''{monsters.length ? t(lang, "bestiaryNoMatch") : (lang === "zh" ? "請先從左下角的齒輪設定 → 自訂怪物卡，匯入怪物 JSON。" : "Use Settings → Custom monsters to import your JSON.")}''')
+          p = "src/utils/localContent.ts"
+          save(p, sections(p,(1,485))+'    if (meta.remoteUrl) continue;\n'+sections(p,(486,9999)))
+
+          # One independent list, one JSON file per monster or a pack. Keep older Markdown imports too.
+          p = "src/settings.ts"
+          def part(*ranges):
+              return sections(p,*ranges)
+          ui = part((1,1),(3,19),(28,29),(31,38),(48,49),(51,52),(55,55),(57,60),(83,83),(87,237),
+                    (353,416),(418,419),(421,421),(423,471),(473,474),(476,476),(478,484),(1116,1128))
+          ui += '''  const head = lang === "zh"
+              ? '<p>在怪物編輯器建立或修改怪物，匯出 JSON，再用下方按鈕匯入。到左側「怪物圖鑑」放置棋子，或右鍵點現有棋子綁定。匯入檔只存於本機瀏覽器，請保留原檔。同名檔案會更新舊資料。</p>'
+              : '<p>Export JSON from the editor, then import it below. Use the Bestiary tool to place a token or right-click an existing token to bind it. Keep a backup. Files are browser-local. Matching names update the import.</p>';
+            const editor = '<a href="/suite/monster-studio/" target="_blank" rel="noopener" style="color:#66d6c3;text-decoration:underline">' + (lang === "zh" ? "開啟怪物卡編輯器 ↗" : "Open Monster Studio ↗") + '</a>';
+          '''
+          ui += part((1138,1146)) + '      ${editor}\n' + part((1147,1150),(1152,1153),(1252,1302))
+          ui += 'function wireCustomMonsters(root: HTMLElement): void {\n' + part((1757,1818)) + '}\n'
+          ui = change(ui,'const text = await file.text();', '''let text = await file.text();
+                if (pendingMode === "json") {
+                  const original = JSON.parse(text.replace(/^\\uFEFF/, ""));
+                  const entries = Array.isArray(original) ? original : (original?.monster ?? [original]);
+                  if (!Array.isArray(entries) || !entries.length ||
+                      entries.some(m => !m || typeof m.name !== "string" || !m.name.trim())) {
+                    throw new Error(getLocalLang() === "zh" ? "請選擇有怪物名稱的 JSON。" : "Expected named monsters.");
+                  }
+                  const monster = entries.map(m => ({...m, name:m.name.trim(), source:String(m.source || "").trim() || "HOMEBREW"}));
+                  text = JSON.stringify({monster});
+                }''')
+          ui += '''
+          const TABS: TabDef[] = [
+            {id:"bestiary", moduleId:"bestiary", zh:`${ICONS.dragon} 自訂怪物卡`, en:`${ICONS.dragon} Custom monsters`,
+              dynamicBody: lang => renderLocalContentBlock(lang), afterRender: root => wireCustomMonsters(root)},
+          '''
+          ui += part((2485,2543),(2360,2484),(2691,3061))
+          ui += '''  {id:"hpBar", moduleId:"hpBar", zh:"HP / 暫時 HP / AC", en:"HP / Temp HP / AC",
+              body:{zh:"<p>右鍵點未綁定怪物卡的角色棋子，選「添加血条组件」。接著點選棋子，編輯目前與最大 HP、暫時 HP 和 AC。綁定怪物卡的棋子可在怪物卡上調整。</p>",
+                    en:"<p>Right-click an unbound character token → Add HP bar. Select it to edit HP, maximum HP, temporary HP and AC. Bound monsters have controls on their card.</p>"}},
+          '''
+          ui += part((2649,2690),(3525,3525)) + 'const VISIBLE_TABS = TABS;\n'
+          ui += part((3532,3551),(3570,3582),(3584,3677),(3679,3765),(3797,3797))
+          ui = change(ui,'let activeTab = workbenchSettings ? (featureSettings ? "features" : "appearance") : "support";','let activeTab: string = "bestiary";')
+          ui = change(ui,'activeTab === "library"','activeTab === "bestiary"')
+          ui = ui.replace('设置 / 关于','戰鬥設定').replace('Settings / About','Combat settings').replace('怪物图鉴','怪物圖鑑')
+          ui = ui.replace('搜索 / 怪物圖鑑','怪物圖鑑').replace('search results + bestiary entries','bestiary entries')
+          ui = ui.replace('血量气泡','棋子血量與 AC').replace('Boss 血条','Boss 血條').replace('定位骰子','骰子').replace('先攻追踪','先攻追蹤')
+          assert set(re.findall(r'moduleId:\s*"(\w+)"',ui)) == active
+          save(p,ui)
+
+          # Normalize all Studio export shapes to the exact envelope understood by Local Content.
+          p = "tools/monster-studio/app.js"
+          replace(p, '  const text = serializeDoc();', '''  clearTimeout(jsonTimer);
+            if (!loadDoc(jsonArea.value, {skipJsonArea:true})) return;
+            if (!state.monsters.length || state.monsters.some(m => !m || typeof m.name !== "string" || !m.name.trim())) {
+              setStatus("請先填寫每張怪物卡的名稱。", "err"); return;
+            }
+            const monster = state.monsters.map(m => ({...m, name:m.name.trim(), source:String(m.source || "").trim() || "HOMEBREW"}));
+            const text = JSON.stringify({...((state.kind === "wrapped") ? state.doc : {}), monster}, null, 2);''')
+          replace(p, '    source: "",', '    source: "HOMEBREW",')
+          p = "tools/monster-studio/index.html"
+          editor = sections(p,(1,25),(43,9999)).replace("https://obr.dnd.center/suite/manifest.json","/suite/")
+          editor = editor.replace("OBR Suite ↗", "安裝與原始碼 ↗").replace("新建空白怪物","新增空白怪物").replace("导出 JSON","匯出 JSON").replace("导入 JSON","匯入 JSON")
+          save(p,editor)
+          p = "dice-panel.html"
+          save(p, re.sub(r'想自己画？打开 <a href="https://obr\.dnd\.center/studio/dice-studio/".*', '<a href="/suite/" target="_blank" rel="noopener" style="color:var(--accent-on)">FullPeople · 原始碼與授權</a>',read(p)))
+
+          # Vite builds the tools and supporting popovers only, using the original native transparency plug-in.
+          p = "vite.config.ts"
+          config = read(p)
+          allowed = ("background","cluster","cluster-row","settings","drag-preview","layout-editor",
+                     "monster-drag-preview","hp-bar","boss-bar","boss-bar-v131")
+          entries = re.findall(r'"([a-z0-9-]+)\.html"',config)
+          keep = [n for n in entries if n in allowed or n.startswith(("dice-","initiative-","bestiary-"))]
+          assert len(keep) >= 25 and set(allowed).issubset(keep)
+          a = config.index("      input: {")
+          b = config.index("\n      },",a)
+          entries = "".join(f'        "{n}": resolve(__dirname, "{n}.html"),\n' for n in keep)
+          save(p,config[:a]+"      input: {\n"+entries+config[b:])
+          manifest = json.loads(read("public/manifest.json"))
+          manifest.update(name="Full Suite 戰鬥版", description="骰子、先攻、HP、暫時 HP、AC、Boss 血條與自訂怪物卡。非官方精簡版。",homepage_url=__import__('os').environ["PAGES_BASE"].rstrip("/")+"/")
+          # Preserve audio permission for dice and initiative sounds.
+          manifest["permissions"] = [{"name":"autoplay","reason":"Dice and initiative sounds when enabled by the user."}]
+          save("public/manifest.json",json.dumps(manifest,ensure_ascii=False,indent=2)+"\n")
+          for unused in ("manifest-dev.json", "announcement.md"):
+              (Path("public") / unused).unlink(missing_ok=True)
+          print("Enabled modules:",sorted(active),"HTML entries:",len(keep))
+      - name: Build the extension without the separate character sheet app
+        working-directory: app
+        run: |
+          set -euo pipefail
+          npm ci
+          node node_modules/typescript/bin/tsc
+          node node_modules/vite/bin/vite.js build
+          node --check tools/monster-studio/app.js
+          node --check tools/monster-studio/statblock.js
+      - name: Save a copy of the deployment recipe
+        env:
+          WORKFLOW: ${{ github.workflow_ref }}
+        run: |
+          path="${WORKFLOW#"$GITHUB_REPOSITORY"/}"
+          file="${path%@refs/*}"
+          test -f "workflow/$file"
+          cp "workflow/$file" workflow/full-suite.yml
+      - name: Include Monster Studio, check panels and publish source
+        env:
+          PAGES_BASE: ${{ steps.pages.outputs.base_url }}
+        shell: python
+        run: |
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import os, html, json, zipfile, subprocess, shutil
+          app = Path("app")
+          site = app / "dist"
+          base = os.environ["PAGES_BASE"].rstrip("/")
+          if urlsplit(base).path != "/suite" or not base.startswith("https://"):
+              raise SystemExit("GitHub Pages must publish this project at https://<user>.github.io/suite/")
+          mf = json.loads((site/"manifest.json").read_text(encoding="utf8"))
+          assert mf["name"] == "Full Suite 戰鬥版" and mf["version"] == "1.3.34"
+          for url in [mf["icon"],mf["background_url"],mf["action"]["icon"],mf["action"]["popover"]]:
+              assert url.startswith("/suite/") and (site/urlsplit(url).path[7:]).stat().st_size
+          for name in ("background","dice-panel","initiative-panel-v131","bestiary-panel","bestiary-monster-info","boss-bar","boss-bar-v131","hp-bar","settings","cluster-row"):
+              page = site / (name+".html")
+              assert "/suite/assets/" in page.read_text(encoding="utf8"), name
+          for unused in ("cc-panel.html","cc-info.html","music-board.html","search-bar.html","fullfog-edit.html","transform.html","card-viewer","portal-edit.html","resource-tracker.html"):
+              assert not (site/unused).exists(), unused
+          assert (site/"monster-placeholder.svg").is_file()
+          studio = site/"monster-studio"
+          studio.mkdir(exist_ok=True)
+          for f in ("index.html","app.js","statblock.js","style.css"):
+              shutil.copyfile(app/"tools"/"monster-studio"/f,studio/f)
+
+          # Publish the exact revised source (tracked files only) and this recipe, never the user's repo contents.
+          src = site/"sources"
+          src.mkdir(exist_ok=True)
+          shutil.copyfile(app/"LICENSE", src/"GPL-3.0.txt")
+          build = os.environ["GITHUB_SHA"]
+          owner = html.escape(os.environ["GITHUB_REPOSITORY"].split("/")[0])
+          mod = ("Full Suite Combat / FullPeople 1.3.34 / GPL-3.0\n"+
+                 "Deployment "+build+" by "+owner+" on "+__import__('datetime').date.today().isoformat()+
+                 "\nModified the active modules, settings, manifest, bestiary sources, editor export and HTML entry points. "+
+                 "The parent source and all third-party credits are retained. See the bundled workflow for the exact build.\n")
+          files = subprocess.check_output(["git","-C","app","ls-files","-z"]).decode().split("\0")
+          with zipfile.ZipFile(src/"combat-source.zip","w",zipfile.ZIP_DEFLATED) as z:
+              for file in files:
+                  if not file or file.startswith(".github/workflows/"): continue
+                  path = app/file
+                  if path.is_file() and not path.is_symlink(): z.write(path,"app/"+file)
+              z.write("workflow/full-suite.yml","recipe/full-suite.yml")
+              z.writestr("CHANGES.txt",mod)
+              z.writestr("app/dist/index.html.template.txt","See recipe/full-suite.yml for the generated landing page.")
+          shutil.copyfile("workflow/full-suite.yml",src/"full-suite.yml")
+          link = html.escape(base+"/manifest.json")
+          page = """<!doctype html><html lang="zh-Hant"><meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Full Suite 戰鬥版 · 安裝</title>
+          <style>
+          *{box-sizing:border-box}body{margin:0;background:#10181c;color:#e7eeec;font:16px/1.75 system-ui,sans-serif}main{max-width:46rem;margin:6vh auto;padding:0 24px}
+          header{display:flex;justify-content:space-between;border-bottom:1px solid #3a4b4f;padding-bottom:.85rem;color:#e9bd7c;letter-spacing:.1em;font:600 .78rem/1.5 monospace}
+          h1{font-size:clamp(1.8rem,6vw,2.75rem);line-height:1.3;margin:2.4rem 0 .5rem}h1 span{color:#84dcca}
+          h2{font-size:1.16rem;margin:1.8em 0 .4em}p{margin:.3rem 0 1rem;color:#c0d0d4}a{color:#8ce3cf}
+          input,button{border:1px solid #41575e;border-radius:7px;padding:.75rem;font-size:1rem}input{color:white;background:#18262b;width:100%}button{margin:.8rem 1rem 0 0;background:#8ce3cf;color:#122535;font-weight:bold;cursor:pointer}footer{border-top:1px solid #3a4b4f;margin-top:2.2rem;padding-top:1rem;color:#abc0c2;font-size:.85rem}
+          </style><main><header><b>OWLBEAR RODEO</b><span>v1.3.34 · COMBAT</span></header>
+          <h1>Full Suite <span>戰鬥版</span></h1>
+          <p>骰子、先攻追蹤、HP、暫時 HP、AC、Boss 血條與自訂怪物卡。</p>
+          <h2>1　將插件加入房間</h2>
+          <input id="url" aria-label="安裝網址" readonly value="__LINK__">
+          <button onclick="copyUrl(this)">複製安裝網址</button><a href="manifest.json">查看設定檔</a>
+          <script>async function copyUrl(btn){const el=document.getElementById('url');el.select();try{await navigator.clipboard.writeText(el.value);btn.textContent='已複製'}catch{btn.textContent='請按 Ctrl+C 複製'}}</script>
+          <p style="margin-top:1rem">在 Owlbear Rodeo 的 Extensions 加入自訂插件。先在測試場景啟用，同一間房只啟用一份 Full Suite。</p>
+          <h2>2　建立自訂怪物卡</h2>
+          <p><a href="monster-studio/" target="_blank" rel="noopener">開啟 Monster Studio ↗</a>　新增空白怪物，填入名稱、HP、AC、能力與動作，再匯出 JSON。請保留原檔，匯入的清單保存在當前瀏覽器中。</p>
+          <p>GM 在左下方展開工具列，按齒輪 → 自訂怪物卡 → 匯入 JSON。從左側圖鑑放置怪物，或右鍵點現有棋子綁定。綁定會把資料寫入場景，請勿放入僅限 GM 閱讀的劇情筆記。</p>
+          <h2>3　顯示數值與 Boss 血條</h2>
+          <p>一般角色棋子可從右鍵選單加入血條元件。綁定怪物的棋子可直接在怪物卡上調整生命值、暫時生命值與 AC。保留原有玩家可見性規則，GM 與玩家可能看到不同資訊。</p>
+          <p>讓 Boss 棋子對玩家可見，填好目前與最大 HP，確認血量未隱藏，再右鍵選「显示为 Boss」。最多同時顯示 3 名 Boss。新放置的怪物預設可能隱藏。</p>
+          <footer id="source">Copyright © 2026 FullPeople · 非官方修改版，由 __OWNER__ 自行架設。<br>
+          <a href="sources/combat-source.zip">修改版原始碼</a>　<a href="sources/GPL-3.0.txt">GPL-3.0</a>　<a href="sources/full-suite.yml">部署檔</a>　<a href="https://github.com/FullPeople/obr-suite">原始專案</a><br>
+          本版保留原作者署名及第三方授權，移除不相關模組並修改怪物匯入與匯出流程。</footer></main></html>"""
+          (site/"index.html").write_text(page.replace("__LINK__",link).replace("__OWNER__",owner),encoding="utf8")
+          print(base+"/manifest.json")
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: app/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.published.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: published
+      - name: Check live manifest, CORS and panels
+        shell: python
+        env:
+          PAGE_URL: ${{ steps.published.outputs.page_url }}
+        run: |
+          import json, os, time
+          from urllib.request import Request, urlopen
+          from urllib.parse import urljoin
+          origin = "https://www.owlbear.rodeo"
+          base = os.environ["PAGE_URL"].rstrip("/") + "/"
+          link = base + "manifest.json"
+          def fetch(url):
+              req = Request(url, headers={"Origin": origin, "Cache-Control":"no-cache"})
+              with urlopen(req, timeout=12) as res:
+                  return res.read(), res.headers
+          for attempt in range(8):
+              try:
+                  data, headers = fetch(link + "?check=" + os.environ["GITHUB_RUN_ID"] + "-" + str(attempt))
+                  mf = json.loads(data)
+                  assert mf["name"] == "Full Suite 戰鬥版" and mf["version"] == "1.3.34", "Unexpected manifest"
+                  assert headers.get("Access-Control-Allow-Origin") in ["*", origin], "CORS header missing for Owlbear Rodeo"
+                  for addr in [mf["background_url"], mf["action"]["popover"]]:
+                      assert addr.startswith("/suite/")
+                      assert b"/suite/assets/" in fetch(urljoin(base,addr))[0], addr
+                  assert b'app.js' in fetch(base+'monster-studio/index.html')[0]
+                  assert b'doExport' in fetch(base+'monster-studio/app.js')[0]
+                  break
+              except Exception as exc:
+                  if attempt == 7:
+                      raise
+                  print("Waiting for GitHub Pages:", exc, flush=True)
+                  time.sleep(10)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              print(f"### Full Suite 戰鬥版 · 1.3.34\n\n[安裝說明與原始碼]({base})\n\n安裝網址\n\n`{link}`\n\n設定檔、跨站讀取與戰鬥面板及怪物編輯器已通過檢查。請另在測試房間確認互動。", file=report)
