@@ -201,8 +201,6 @@ jobs:
           # Preserve audio permission for dice and initiative sounds.
           manifest["permissions"] = [{"name":"autoplay","reason":"Dice and initiative sounds when enabled by the user."}]
           save("public/manifest.json",json.dumps(manifest,ensure_ascii=False,indent=2)+"\n")
-          for unused in ("manifest-dev.json", "announcement.md"):
-              (Path("public") / unused).unlink(missing_ok=True)
           print("Enabled modules:",sorted(active),"HTML entries:",len(keep))
       - name: Build the extension without the separate character sheet app
         working-directory: app
@@ -231,6 +229,9 @@ jobs:
           import os, html, json, zipfile, subprocess, shutil
           app = Path("app")
           site = app / "dist"
+          # TypeScript imports the development manifest. Exclude it only from the finished site.
+          for unused in ("manifest-dev.json", "announcement.md"):
+              (site / unused).unlink(missing_ok=True)
           base = os.environ["PAGES_BASE"].rstrip("/")
           if urlsplit(base).path != "/suite" or not base.startswith("https://"):
               raise SystemExit("GitHub Pages must publish this project at https://<user>.github.io/suite/")
